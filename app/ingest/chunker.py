@@ -14,6 +14,14 @@ MIN_CHUNK_SIZE = 100
 _BULLET_RE = re.compile(r"^(?:[-*\u2022\u25aa]|\d{1,2}[.)])\s+")
 _NUMBERED_RE = re.compile(r"^\d{1,2}[.)]\s+(.+)$")
 _DAY_RE = re.compile(r"^(?:hari|day)\s*(?:ke-?)?\s*\d+\b", re.IGNORECASE)
+_DAY_NUM = r"(?:hari|day)[ \t]*(?:ke[ \t]*-?[ \t]*)?(\d{1,2})(?:[-\u2013](\d{1,2}))?(?!\d)"
+_DAY_INLINE_RE = re.compile(  # day marker followed by a separator and a description
+    r"^((?:hari|day)\s*(?:ke\s*-?\s*)?\d{1,2})\s*[:\-\u2013\u2014|]\s*(?!\d)(.+)$", re.IGNORECASE)
+_DAY_IN_BODY_RE = re.compile(  # at line start, or after a sentence end when followed by a separator
+    rf"^{_DAY_NUM}(?![ \t]*(?:malam|sebelum|setelah))|(?<=[.!?] ){_DAY_NUM}(?=[ \t]*[:\u2013\u2014])",
+    re.IGNORECASE | re.MULTILINE)
+DAY_BREAK_MIN = 80     # tokens needed before splitting between itinerary and non-itinerary text
+DEFAULT_SECTION = "Umum"
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'\u201c(\[])")
 _SMALL_WORDS = {"di", "ke", "dan", "yang", "untuk", "dari", "pada", "dengan", "atau", "per", "&", "of", "the", "and"}
 _ABBREVIATIONS = {
@@ -34,6 +42,7 @@ class Chunk:
     sections: list[str]       # all sections touched by the chunk
     doc_title: str
     token_count: int
+    days: list[int]           # itinerary day numbers found in the chunk
 
     def metadata(self) -> dict:
         return {
@@ -45,6 +54,7 @@ class Chunk:
             "sections": self.sections,
             "doc_title": self.doc_title,
             "token_count": self.token_count,
+            "days": self.days,
         }
 
 
@@ -158,6 +168,12 @@ def _parse_sections(pages: list[dict], doc_title: str) -> list[tuple[str | None,
                 skip_title = False  # document title lives in the chunk prefix
                 continue
             level = heading_level(line)
+            inline_day = None if level else _DAY_INLINE_RE.match(line)
+            if inline_day:  # "Hari 2: long description." -> heading "Hari 2" + body line
+                close_section()
+                l2 = inline_day.group(1)
+                pending = [line, p["page"]]
+                continue
             if level:
                 close_section()
                 text = _clean_heading(line)
@@ -174,6 +190,54 @@ def _parse_sections(pages: list[dict], doc_title: str) -> list[tuple[str | None,
             pending = [line, p["page"]]
     close_section()
     return sections
+
+
+# ---------- itinerary labels ----------
+
+def _leaf(sec: str | None) -> str:
+    return sec.split(" > ")[-1] if sec else ""
+
+
+def _parent(sec: str) -> str:
+    return sec.rsplit(" > ", 1)[0] if " > " in sec else ""
+
+
+def _is_day(sec: str | None) -> bool:
+    return bool(_DAY_RE.match(_leaf(sec)))
+
+
+def _day_numbers(sections: list[str], body: str) -> list[int]:
+    if not any(_is_day(s) or re.search(r"itinerary|jadwal", s, re.IGNORECASE) for s in sections):
+        return []
+    found: set[int] = set()
+    texts = [_leaf(s) for s in sections if _is_day(s)]
+    matches = [m for t in texts for m in re.finditer("^" + _DAY_NUM, t, re.IGNORECASE)]
+    matches += list(_DAY_IN_BODY_RE.finditer(body))
+    for m in matches:
+        nums = [int(g) for g in m.groups() if g]
+        first, last = nums[0], nums[-1]
+        found.update(range(first, last + 1) if first <= last <= first + 14 else [first])
+    return sorted(found)
+
+
+def _label_candidates(sections: list[str], days: list[int]) -> list[str]:
+    """Section labels for one chunk, most descriptive first."""
+    if not sections:
+        return []
+    day_secs = [s for s in sections if _is_day(s)]
+    if days and (len(days) > 1 or len(sections) > 1):
+        base = day_secs[0] if day_secs else sections[0]
+        parent = _parent(base) if day_secs else base
+        head = f"{parent} > " if parent else ""
+        full = head + ", ".join(f"Hari {d}" for d in days)
+        contiguous = days == list(range(days[0], days[-1] + 1))
+        short = head + (f"Hari {days[0]}-{days[-1]}" if contiguous else f"Hari {days[0]} dst")
+        others = [s for s in sections if not _is_day(s) and s not in (parent, base)]
+        extra = "".join(f"; {_leaf(s)}" for s in others)
+        return [full + extra, full, short]
+    if len(sections) > 1:
+        return ["; ".join([sections[0]] + [_leaf(s) for s in sections[1:]]), sections[0]]
+    return [sections[0]]
 
 
 # ---------- chunk assembly ----------
@@ -249,6 +313,8 @@ def chunk_pages(
 
     # Reserve room for the longest prefix so every chunk fits chunk_size.
     reserve = max((tok(prefix_for(s) + "\n") for s, _ in sections), default=0)
+    if any(_is_day(s) for s, _ in sections):  # room for combined "Hari 1, Hari 2, ..." labels
+        reserve = max(reserve, min(tok(doc_title) + 30, chunk_size // 4))
     budget = max(chunk_size - reserve, chunk_size // 2)
     fill_target = int(min_fill * chunk_size) - reserve
 
@@ -265,22 +331,40 @@ def chunk_pages(
 
     def emit(cur: list[_Item]) -> None:
         body = _join(cur)
-        text = f"{prefix_for(cur[0].section)}\n{body}"
         secs = list(dict.fromkeys(i.section for i in cur if i.section))
+        days = _day_numbers(secs, body)
+        labels = _label_candidates(secs, days)
+        label = next((c for c in labels if tok(f"{doc_title} | {c}\n") <= reserve),
+                     cur[0].section or (secs[0] if secs else None))
+        text = f"{prefix_for(label)}\n{body}"
         chunks.append(Chunk(
             chunk_index=len(chunks), text=text, body=body, filename=filename,
-            page=cur[0].unit.page, page_end=cur[-1].unit.page, section=cur[0].section,
-            sections=secs, doc_title=doc_title, token_count=tok(text),
+            page=cur[0].unit.page, page_end=cur[-1].unit.page, section=label or DEFAULT_SECTION,
+            sections=secs, doc_title=doc_title, token_count=tok(text), days=days,
         ))
 
     cur: list[_Item] = []
     cur_tok = 0
     has_new = False
     for it in items:
-        if cur and it.section != cur[-1].section and cur_tok >= fill_target:
-            emit(cur)  # section boundary and chunk already full enough
-            cur, cur_tok, has_new = [], 0, False
+        if cur and it.section != cur[-1].section:
+            before, after = cur[-1].section, it.section
+            if _is_day(before) and _is_day(after) and _parent(before) == _parent(after):
+                split = False  # keep consecutive itinerary days together up to the budget
+            elif _is_day(before) != _is_day(after) and cur_tok >= DAY_BREAK_MIN:
+                split = True
+            else:
+                split = cur_tok >= fill_target
+            if split:
+                emit(cur)  # section boundary and chunk already full enough
+                cur, cur_tok, has_new = [], 0, False
         extra = tok(f"[{it.section}]\n") if cur and it.section != cur[-1].section and it.section else 0
+        if cur and cur_tok + it.tok + extra > budget and _is_day(it.section) and it.section == cur[-1].section:
+            k = next(i for i, x in enumerate(cur) if x.section == it.section)
+            run_tok = sum(x.tok for x in cur[k:])
+            if k and sum(x.tok for x in cur[:k]) >= DAY_BREAK_MIN and run_tok + it.tok <= budget:
+                emit(cur[:k])  # move the unfinished day as a whole to the next chunk
+                cur, cur_tok = cur[k:], run_tok
         if cur and cur_tok + it.tok + extra > budget:
             emit(cur)
             tail: list[_Item] = []  # trailing whole sentences of the same section

@@ -1,33 +1,26 @@
-"""Embed the question, call match_chunks, return chunks + similarity + metadata."""
+"""Embed the question, run (hybrid) search on chunks_v2, return chunks + similarity + metadata."""
 import json
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import psycopg
 from psycopg.rows import dict_row
 
 from app import db
 from app.config import get_settings
+from app.ingest import embedder
+from app.rag import query
 from app.rag.errors import RetrievalDBError
 
 log = logging.getLogger(__name__)
 
-# Names the Room 2 embedder might expose for a query embedding; tried in order.
-# (name, takes_single_string)
-_EMBEDDER_CANDIDATES = (
-    ("embed_query", True),
-    ("embed_texts", False),
-    ("embed", False),
-    ("encode_texts", False),
-    ("encode", False),
-)
-_fallback_model = None
+DEFAULT_SECTION = "Umum"
 
 
 @dataclass
 class RetrievedChunk:
     content: str
-    similarity: float
+    similarity: float  # cosine similarity (not the fused score)
     filename: str | None = None
     page: int | None = None
     section: str | None = None
@@ -36,47 +29,9 @@ class RetrievedChunk:
     metadata: dict = field(default_factory=dict)
 
 
-def _to_list(vec) -> list[float]:
-    vec = vec.tolist() if hasattr(vec, "tolist") else vec
-    # A batch of one vector -> unwrap
-    if len(vec) > 0 and (isinstance(vec[0], (list, tuple)) or hasattr(vec[0], "tolist")):
-        vec = vec[0].tolist() if hasattr(vec[0], "tolist") else vec[0]
-    return [float(x) for x in vec]
-
-
-def _embed_via_room2(text: str) -> list[float] | None:
-    """Use the Room 2 embedder module if a known function exists, else None."""
-    try:
-        from app.ingest import embedder
-    except Exception as exc:  # noqa: BLE001
-        log.warning("Room 2 embedder import failed: %s", type(exc).__name__)
-        return None
-    for name, single in _EMBEDDER_CANDIDATES:
-        fn = getattr(embedder, name, None)
-        if not callable(fn):
-            continue
-        try:
-            return _to_list(fn(text if single else [text]))
-        except Exception as exc:  # noqa: BLE001
-            log.warning("embedder.%s failed: %s", name, type(exc).__name__)
-    return None
-
-
-def _embed_fallback(text: str) -> list[float]:
-    """Same model and normalization as ingest, loaded lazily (query is short)."""
-    global _fallback_model
-    if _fallback_model is None:
-        from sentence_transformers import SentenceTransformer
-
-        _fallback_model = SentenceTransformer(get_settings().EMBEDDING_MODEL)
-    return _to_list(_fallback_model.encode(text, normalize_embeddings=True))
-
-
 def embed_question(text: str) -> list[float]:
-    vec = _embed_via_room2(text)
-    if vec is None:
-        log.warning("Using fallback query embedder (same model as ingest)")
-        vec = _embed_fallback(text)
+    # No silent fallback: a wrong prefix or model would quietly ruin the ranking.
+    vec = embedder.embed_query(text)
     expected = get_settings().EMBEDDING_DIM
     if len(vec) != expected:
         raise RuntimeError(f"Query embedding has {len(vec)} dims, expected {expected}")
@@ -95,43 +50,23 @@ def _as_dict(value) -> dict:
     return {}
 
 
-def _similarity(row: dict) -> float:
-    if row.get("similarity") is not None:
-        return float(row["similarity"])
-    if row.get("distance") is not None:
-        return 1.0 - float(row["distance"])
-    raise RuntimeError(f"match_chunks returned no similarity column: {sorted(row)}")
-
-
-def _filenames_by_doc(conn, doc_ids: list) -> dict:
-    """Look up filename/title in documents for chunks whose metadata lacks them."""
-    if not doc_ids:
-        return {}
-    rows = conn.execute(
-        "SELECT id, filename, title FROM documents WHERE id = ANY(%s)", (doc_ids,)
-    ).fetchall()
-    return {r["id"]: r for r in rows}
-
-
-def search(question: str, top_k: int | None = None) -> list[RetrievedChunk]:
-    """Top-k chunks by similarity, with NO threshold applied (useful for tuning)."""
+def search(question: str, top_k: int | None = None, hybrid: bool | None = None) -> list[RetrievedChunk]:
+    """Top-k chunks in ranked order, with NO threshold applied (useful for tuning)."""
     cfg = get_settings()
     k = top_k or cfg.RETRIEVAL_TOP_K
-    vec = embed_question(question)
-    vec_text = "[" + ",".join(f"{x:.7f}" for x in vec) + "]"
+    use_hybrid = cfg.HYBRID_SEARCH if hybrid is None else hybrid
+    vec_text = "[" + ",".join(f"{x:.7f}" for x in embed_question(question)) + "]"
+    ts = query.build_tsquery(question) if use_hybrid else None
     try:
         with db.get_pool().connection(timeout=10) as conn:
-            conn.row_factory = dict_row
-            rows = conn.execute(
-                "SELECT * FROM match_chunks(%s::vector, %s::int)", (vec_text, k)
-            ).fetchall()
-            need_doc = [
-                r.get("document_id")
-                for r in rows
-                if r.get("document_id") is not None
-                and not (_as_dict(r.get("metadata")).get("filename") or r.get("filename"))
-            ]
-            docs = _filenames_by_doc(conn, list(set(need_doc)))
+            with conn.cursor(row_factory=dict_row) as cur:
+                cur.execute("SELECT id, filename, title FROM documents_v2")
+                docs = cur.fetchall()
+                cur.execute(
+                    "SELECT * FROM search_chunks_v2(%s::vector, %s::text, %s::int, %s::int)",
+                    (vec_text, ts, max(cfg.HYBRID_CANDIDATES, k), cfg.RRF_K),
+                )
+                rows = cur.fetchall()
     except psycopg.Error as exc:
         raise RetrievalDBError(type(exc).__name__) from exc
     except Exception as exc:  # pool timeout etc.
@@ -139,28 +74,63 @@ def search(question: str, top_k: int | None = None) -> list[RetrievedChunk]:
             raise RetrievalDBError(type(exc).__name__) from exc
         raise
 
-    chunks: list[RetrievedChunk] = []
+    if not rows:
+        log.warning("chunks_v2 returned nothing. Did you run the ingest after apply_hybrid_schema?")
     for r in rows:
-        meta = _as_dict(r.get("metadata"))
-        doc = docs.get(r.get("document_id"), {})
+        r["metadata"] = _as_dict(r.get("metadata"))
+    stored = {r["metadata"].get("embedding_model") for r in rows} - {None}
+    if stored and stored != {cfg.EMBEDDING_MODEL}:
+        raise RuntimeError(
+            f"chunks_v2 was embedded with {sorted(stored)} but EMBEDDING_MODEL={cfg.EMBEDDING_MODEL}. "
+            "Fix .env or run the ingest again."
+        )
+
+    ranked = query.rank(rows, docs, question, k, package_boost=cfg.PACKAGE_BOOST,
+                        day_boost=cfg.DAY_BOOST, max_per_doc=cfg.MAX_PER_DOC)
+    by_id = {d["id"]: d for d in docs}
+    chunks: list[RetrievedChunk] = []
+    for r in ranked:
+        meta = r["metadata"]
+        doc = by_id.get(r["document_id"], {})
         page = meta.get("page")
+        section = meta.get("section")
         chunks.append(
             RetrievedChunk(
                 content=r.get("content") or "",
-                similarity=_similarity(r),
-                filename=meta.get("filename") or r.get("filename") or doc.get("filename"),
+                similarity=float(r["similarity"]),
+                filename=meta.get("filename") or doc.get("filename"),
                 page=int(page) if isinstance(page, (int, float)) else None,
-                section=meta.get("section"),
+                section=section if section and section != "None" else DEFAULT_SECTION,
                 doc_title=meta.get("doc_title") or doc.get("title"),
-                chunk_id=str(r["id"]) if r.get("id") is not None else None,
+                chunk_id=str(r["id"]),
                 metadata=meta,
             )
         )
-    chunks.sort(key=lambda c: c.similarity, reverse=True)
     return chunks
 
 
+def _with_scope(chunks: list[RetrievedChunk], question: str) -> list[RetrievedChunk]:
+    """Tell the LLM which document each rule belongs to (general FAQ vs one package)."""
+    docs = {c.filename: {"id": c.filename, "filename": c.filename, "title": c.doc_title} for c in chunks}
+    named = query.detect_packages(question, list(docs.values()))
+    out = []
+    for i, c in enumerate(chunks):
+        scope = "FAQ umum agen" if query.is_faq(docs[c.filename]) else f"khusus {c.doc_title or c.filename}"
+        header = f"Cakupan: {scope}"
+        if i == 0 and not named and len(docs) > 1:
+            header = ("Catatan: pertanyaan tidak menyebut nama paket yang dikenali. Utamakan FAQ umum; "
+                      "jika aturan tiap paket berbeda, jelaskan bedanya atau minta pengguna memilih paket.\n" + header)
+        out.append(replace(c, content=f"{header}\n{c.content}"))
+    return out
+
+
 def retrieve(question: str, top_k: int | None = None) -> list[RetrievedChunk]:
-    """Chunks at or above RETRIEVAL_MIN_SIMILARITY; empty list if none."""
+    """Chunks for the LLM. Empty if even the best cosine similarity is below the threshold.
+
+    The threshold gates the whole question, so keyword hits with a low cosine are not dropped.
+    """
     min_sim = get_settings().RETRIEVAL_MIN_SIMILARITY
-    return [c for c in search(question, top_k) if c.similarity >= min_sim]
+    chunks = search(question, top_k)
+    if not chunks or max(c.similarity for c in chunks) < min_sim:
+        return []
+    return _with_scope(chunks, question)

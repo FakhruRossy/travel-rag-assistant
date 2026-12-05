@@ -15,17 +15,25 @@ class Settings(BaseSettings):
     LLM_MODEL: str = "openai/gpt-oss-120b"
     # Comma-separated, tried in order when the main model fails
     LLM_FALLBACK_MODELS: str = "openai/gpt-oss-20b,qwen/qwen3.8-27b"
-    EMBEDDING_MODEL: str = "paraphrase-multilingual-MiniLM-L12-v2"
+    EMBEDDING_MODEL: str = "intfloat/multilingual-e5-small"
     EMBEDDING_DIM: int = 384
     LLM_MAX_TOKENS: int = 1024
-    RETRIEVAL_TOP_K: int = 4  # Room 3: 5 -> 4 (Groq token budget)
+    RETRIEVAL_TOP_K: int = 6  # Room 3b: 4 -> 6
 
     # --- Room 3 ---
-    # Chunks below this cosine similarity are dropped (0 disables the filter)
-    RETRIEVAL_MIN_SIMILARITY: float = 0.30
+    # If the BEST cosine similarity of a question is below this, nothing is returned
+    # (0 disables). Tune per model with scripts/eval_retrieval.py.
+    RETRIEVAL_MIN_SIMILARITY: float = 0.0
     # Rough token budget for the context block (rest of the ~6K limit is
     # system prompt + question + completion)
-    CONTEXT_TOKEN_BUDGET: int = 2000
+    CONTEXT_TOKEN_BUDGET: int = 2800
+    # --- Room 3b: retrieval ---
+    HYBRID_SEARCH: bool = True      # vector + full-text, fused with RRF
+    RRF_K: int = 60
+    HYBRID_CANDIDATES: int = 30     # candidates taken from each search before fusion
+    PACKAGE_BOOST: float = 0.02     # bonus for the package named in the question (0 disables)
+    DAY_BOOST: float = 0.01         # bonus for chunks containing the asked itinerary day
+    MAX_PER_DOC: int = 2            # when no package is named (0 disables)
     # Answer cache (in-memory, per process)
     CACHE_TTL_SECONDS: int = 3600
     CACHE_MAX_ITEMS: int = 200

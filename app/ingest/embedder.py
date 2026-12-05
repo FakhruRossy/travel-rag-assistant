@@ -1,6 +1,10 @@
-"""Embedding with sentence-transformers: lazy singleton, batching, normalized vectors."""
+"""Embedding with sentence-transformers: lazy singleton, batching, normalized vectors.
+
+e5 models need "query: " / "passage: " prefixes; other models get the text unchanged.
+"""
 from __future__ import annotations
 
+import re
 import threading
 
 from app.ingest.env import embedding_dim, embedding_model
@@ -19,6 +23,15 @@ class EmbeddingDimError(RuntimeError):
 
 def _hf_id(name: str) -> str:
     return name if "/" in name else f"sentence-transformers/{name}"
+
+
+def is_e5(name: str) -> bool:
+    return re.search(r"(^|[-_])e5($|[-_])", name.split("/")[-1].lower()) is not None
+
+
+def add_prefix(texts: list[str], kind: str, model_name: str) -> list[str]:
+    """kind is "query" or "passage"."""
+    return [f"{kind}: {t}" for t in texts] if is_e5(model_name) else list(texts)
 
 
 def get_model():
@@ -56,7 +69,16 @@ def get_token_counter():
 
 
 def embed_texts(texts: list[str], batch_size: int = BATCH_SIZE) -> list[list[float]]:
-    """Encode texts in batches; returns L2-normalized vectors."""
+    """Encode document chunks (passages); returns L2-normalized vectors."""
+    return _encode(add_prefix(texts, "passage", embedding_model()), batch_size)
+
+
+def embed_query(text: str) -> list[float]:
+    """Encode one search question."""
+    return _encode(add_prefix([text], "query", embedding_model()), 1)[0]
+
+
+def _encode(texts: list[str], batch_size: int) -> list[list[float]]:
     if not texts:
         return []
     model = get_model()

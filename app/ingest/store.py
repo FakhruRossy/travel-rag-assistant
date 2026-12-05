@@ -1,4 +1,7 @@
-"""Persist documents + chunks (pgvector) in one transaction; re-ingest replaces old rows."""
+"""Persist documents + chunks (pgvector) in one transaction; re-ingest replaces old rows.
+
+Writes to documents_v2 / chunks_v2 so the old tables (used by older branches) stay untouched.
+"""
 from __future__ import annotations
 
 from typing import Sequence
@@ -8,7 +11,10 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from app.ingest.chunker import Chunk
-from app.ingest.env import database_url, embedding_dim
+from app.ingest.env import database_url, embedding_dim, embedding_model
+
+DOC_TABLE = "documents_v2"
+CHUNK_TABLE = "chunks_v2"
 
 # Column-name candidates: schema.sql was written in Room 1, so we resolve names at runtime.
 DOC_PK = ("id", "document_id", "doc_id")
@@ -46,7 +52,7 @@ def _columns(cur, table: str) -> dict[str, bool]:
     )
     rows = cur.fetchall()
     if not rows:
-        raise StoreError(f"Table {table!r} not found. Run: python -m scripts.apply_schema")
+        raise StoreError(f"Table {table!r} not found. Run: python -m scripts.apply_hybrid_schema")
     return {
         name: (nullable == "NO" and default is None and ident == "NO" and gen == "NEVER")
         for name, nullable, default, ident, gen in rows
@@ -90,7 +96,7 @@ def save_document(
     with psycopg.connect(db_url or database_url(), autocommit=True,
                          prepare_threshold=None, connect_timeout=15) as conn:
         with conn.cursor() as cur:
-            dcols, ccols = _columns(cur, "documents"), _columns(cur, "chunks")
+            dcols, ccols = _columns(cur, DOC_TABLE), _columns(cur, CHUNK_TABLE)
 
         pk = _need(dcols, DOC_PK, "documents")
         d_fn = _need(dcols, DOC_FILENAME, "documents")
@@ -114,25 +120,27 @@ def save_document(
             _pick(ccols, CH_SECTION): lambda c: c.section,
             _pick(ccols, CH_TOKENS): lambda c: c.token_count,
             _pick(ccols, CH_FILENAME): lambda c: c.filename,
-            _pick(ccols, META): lambda c: Jsonb(c.metadata()),
+            _pick(ccols, META): lambda c: Jsonb({**c.metadata(), "embedding_model": embedding_model()}),
         }
         optional = {k: v for k, v in optional.items() if k}
         chunk_cols += list(optional)
         _check_required("chunks", ccols, set(chunk_cols) | {_pick(ccols, DOC_PK) or "id"})
 
         placeholders = [sql.SQL("%s::vector") if c == c_emb else sql.SQL("%s") for c in chunk_cols]
-        insert_chunk = sql.SQL("INSERT INTO chunks ({}) VALUES ({})").format(
-            sql.SQL(", ").join(map(sql.Identifier, chunk_cols)), sql.SQL(", ").join(placeholders))
-        insert_doc = sql.SQL("INSERT INTO documents ({}) VALUES ({}) RETURNING {}").format(
-            sql.SQL(", ").join(map(sql.Identifier, doc_vals)),
+        insert_chunk = sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
+            sql.Identifier(CHUNK_TABLE), sql.SQL(", ").join(map(sql.Identifier, chunk_cols)), sql.SQL(", ").join(placeholders))
+        insert_doc = sql.SQL("INSERT INTO {} ({}) VALUES ({}) RETURNING {}").format(
+            sql.Identifier(DOC_TABLE), sql.SQL(", ").join(map(sql.Identifier, doc_vals)),
             sql.SQL(", ").join(sql.SQL("%s") for _ in doc_vals), sql.Identifier(pk))
 
         with conn.transaction():  # all-or-nothing: old data is kept if anything fails
             with conn.cursor() as cur:
                 # Explicit chunk delete first, so it works even without ON DELETE CASCADE.
-                cur.execute(sql.SQL("DELETE FROM chunks WHERE {} IN (SELECT {} FROM documents WHERE {} = %s)")
-                            .format(sql.Identifier(c_fk), sql.Identifier(pk), sql.Identifier(d_fn)), (filename,))
-                cur.execute(sql.SQL("DELETE FROM documents WHERE {} = %s").format(sql.Identifier(d_fn)), (filename,))
+                cur.execute(sql.SQL("DELETE FROM {} WHERE {} IN (SELECT {} FROM {} WHERE {} = %s)").format(
+                    sql.Identifier(CHUNK_TABLE), sql.Identifier(c_fk), sql.Identifier(pk),
+                    sql.Identifier(DOC_TABLE), sql.Identifier(d_fn)), (filename,))
+                cur.execute(sql.SQL("DELETE FROM {} WHERE {} = %s").format(
+                    sql.Identifier(DOC_TABLE), sql.Identifier(d_fn)), (filename,))
                 cur.execute(insert_doc, list(doc_vals.values()))
                 doc_id = cur.fetchone()[0]
                 rows = []
