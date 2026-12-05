@@ -12,3 +12,12 @@
 - Config via pydantic-settings from .env; secrets never committed.
 - HuggingFace model cache lives in a Docker volume (no re-download).
 - Setup only: no ingest, retrieval, or chat logic yet.
+
+## Room 3 decisions
+- Retrieval: top-k 4, similarity >= 0.30 (RETRIEVAL_MIN_SIMILARITY); empty result skips the LLM.
+- Prompt: strict Indonesian system prompt; question wrapped as data against prompt injection.
+- Context budget ~2000 est. tokens (chars/3); lowest-similarity chunks dropped first.
+- LLM: 1 retry (0.6s backoff) per model, then next model; long Retry-After on 429 skips the retry.
+- reasoning_effort goes only to openai/gpt-oss models; dropped automatically on HTTP 400.
+- Cache: in-memory LRU + TTL (1h, 200 items); key = lowercased, whitespace-collapsed question.
+- Rate limit: 10 req/min/IP sliding window; in-memory, per process (use --proxy-headers behind a proxy).

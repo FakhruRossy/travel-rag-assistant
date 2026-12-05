@@ -5,6 +5,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 from app import db
+from app.api.chat import router as chat_router
 
 
 @asynccontextmanager
@@ -15,6 +16,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Travel AI Assistant", version="0.1.0", lifespan=lifespan)
+app.include_router(chat_router)
 
 
 @app.get("/health")

@@ -1,0 +1,71 @@
+"""retrieve -> prompt -> LLM, with answer cache."""
+from dataclasses import dataclass, field, replace
+
+from app.config import get_settings
+from app.rag import llm, retriever
+from app.rag.cache import TTLCache, normalize
+from app.rag.prompt import NOT_FOUND_ANSWER, build_messages
+
+
+@dataclass(frozen=True)
+class Source:
+    filename: str | None
+    page: int | None
+    similarity: float
+
+
+@dataclass(frozen=True)
+class RagResult:
+    answer: str
+    sources: list[Source] = field(default_factory=list)
+    model: str | None = None
+    total_tokens: int | None = None
+    cached: bool = False
+
+
+_cache: TTLCache | None = None
+
+
+def _get_cache() -> TTLCache:
+    global _cache
+    if _cache is None:
+        cfg = get_settings()
+        _cache = TTLCache(cfg.CACHE_TTL_SECONDS, cfg.CACHE_MAX_ITEMS)
+    return _cache
+
+
+def _sources(chunks) -> list[Source]:
+    """One entry per (filename, page), keeping the best similarity."""
+    best: dict[tuple, Source] = {}
+    for c in chunks:
+        key = (c.filename, c.page)
+        if key not in best or c.similarity > best[key].similarity:
+            best[key] = Source(c.filename, c.page, round(c.similarity, 4))
+    return sorted(best.values(), key=lambda s: s.similarity, reverse=True)
+
+
+def ask(question: str, use_cache: bool = True) -> RagResult:
+    cfg = get_settings()
+    key = normalize(question)
+    if use_cache:
+        hit = _get_cache().get(key)
+        if hit is not None:
+            return replace(hit, cached=True)
+
+    chunks = retriever.retrieve(question)
+    if not chunks:
+        # No relevant context: skip the LLM entirely to save quota
+        result = RagResult(answer=NOT_FOUND_ANSWER)
+    else:
+        messages, used = build_messages(question, chunks, cfg.CONTEXT_TOKEN_BUDGET)
+        out = llm.generate(messages)
+        result = RagResult(
+            answer=out.text,
+            sources=_sources(used),
+            model=out.model,
+            total_tokens=out.total_tokens,
+        )
+
+    if use_cache:
+        _get_cache().set(key, result)
+    return result
