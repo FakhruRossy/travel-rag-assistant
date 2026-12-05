@@ -1,0 +1,5 @@
+# Auto-merged by `docker compose`. Mounts PDFs from the host so they can change without a rebuild.
+services:
+  api:
+    volumes:
+      - ./data:/app/data

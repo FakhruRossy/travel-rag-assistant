@@ -1,0 +1,70 @@
+"""Embedding with sentence-transformers: lazy singleton, batching, normalized vectors."""
+from __future__ import annotations
+
+import threading
+
+from app.ingest.env import embedding_dim, embedding_model
+
+BATCH_SIZE = 16        # small batches keep RAM low under WSL 4GB
+MAX_SEQ_LEN = 512      # model default is 128; raise it so 300-400 token chunks are not truncated
+
+_model = None
+_tokenizer = None
+_lock = threading.Lock()
+
+
+class EmbeddingDimError(RuntimeError):
+    pass
+
+
+def _hf_id(name: str) -> str:
+    return name if "/" in name else f"sentence-transformers/{name}"
+
+
+def get_model():
+    """Load the model once. Fails fast if its dimension differs from EMBEDDING_DIM."""
+    global _model
+    if _model is None:
+        with _lock:
+            if _model is None:
+                from sentence_transformers import SentenceTransformer
+
+                name, expected = embedding_model(), embedding_dim()
+                model = SentenceTransformer(name, device="cpu")
+                model.max_seq_length = MAX_SEQ_LEN
+                actual = model.get_sentence_embedding_dimension()
+                if actual != expected:
+                    raise EmbeddingDimError(
+                        f"Model {name!r} outputs {actual} dims but EMBEDDING_DIM={expected}. "
+                        "Fix .env or the model (schema uses vector(384))."
+                    )
+                _model = model
+    return _model
+
+
+def get_token_counter():
+    """Token counter backed by the embedding model's own tokenizer (tokenizer files only)."""
+    global _tokenizer
+    if _tokenizer is None:
+        with _lock:
+            if _tokenizer is None:
+                from transformers import AutoTokenizer
+
+                _tokenizer = AutoTokenizer.from_pretrained(_hf_id(embedding_model()))
+    tk = _tokenizer
+    return lambda text: len(tk(text, add_special_tokens=False, verbose=False)["input_ids"])
+
+
+def embed_texts(texts: list[str], batch_size: int = BATCH_SIZE) -> list[list[float]]:
+    """Encode texts in batches; returns L2-normalized vectors."""
+    if not texts:
+        return []
+    model = get_model()
+    vecs = model.encode(
+        texts, batch_size=batch_size, normalize_embeddings=True,
+        convert_to_numpy=True, show_progress_bar=False,
+    )
+    expected = embedding_dim()
+    if vecs.ndim != 2 or vecs.shape[1] != expected:
+        raise EmbeddingDimError(f"Got embeddings of shape {vecs.shape}, expected (n, {expected})")
+    return vecs.tolist()

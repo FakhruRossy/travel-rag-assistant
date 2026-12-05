@@ -1,0 +1,14 @@
+# Technical Notes
+- Backend: FastAPI on Python 3.12 (Docker); host Python 3.14 is not used.
+- DB: Supabase Postgres + pgvector via psycopg v3 (simple pool).
+- Connection: Supabase Session pooler URL (not direct connection).
+- Tables: documents, chunks; chunks.embedding is vector(384) with HNSW cosine index.
+- Search: SQL function match_chunks(query_embedding, match_count).
+- Embedding: local sentence-transformers paraphrase-multilingual-MiniLM-L12-v2 (384 dims).
+- Torch CPU-only wheel to keep the image small (WSL limited to 4GB RAM).
+- LLM: Groq via OpenAI-compatible API (https://api.groq.com/openai/v1).
+- Models: openai/gpt-oss-120b -> openai/gpt-oss-20b -> qwen/qwen3.8-27b (fallback order).
+- Groq free limits: 30 RPM, 8K tokens/min, 200K tokens/day per model.
+- Config via pydantic-settings from .env; secrets never committed.
+- HuggingFace model cache lives in a Docker volume (no re-download).
+- Setup only: no ingest, retrieval, or chat logic yet.
