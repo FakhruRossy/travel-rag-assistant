@@ -2,18 +2,20 @@
 
   python -m scripts.eval_retrieval --mode baseline   # old tables + MiniLM (works before re-ingest)
   python -m scripts.eval_retrieval --mode new        # chunks_v2, settings from .env
+  python -m scripts.eval_retrieval --provider gemini         # override EMBEDDING_PROVIDER
   python -m scripts.eval_retrieval --mode new --hybrid off
 No LLM calls are made.
 """
 from __future__ import annotations
 
 import argparse
+import os
 import re
 
 import psycopg
 from psycopg.rows import dict_row
 
-from app.ingest.env import database_url
+from app.ingest.env import PROVIDERS, database_url, profile
 
 BASELINE_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
 K = 6
@@ -50,8 +52,27 @@ def matches(content: str, name: str, doc_re: str, text_re: str) -> bool:
     return bool(re.search(doc_re, name, re.I) and re.search(text_re, content, re.I))
 
 
+def use_provider(provider: str | None) -> str:
+    """Apply --provider and let API calls wait out the per-minute limit."""
+    from app.config import get_settings
+    from app.ingest import gemini
+
+    if provider:
+        os.environ["EMBEDDING_PROVIDER"] = provider
+        get_settings.cache_clear()
+    gemini.set_patient()
+    return profile().provider
+
+
+def threshold_name(provider: str) -> str:
+    return "RETRIEVAL_MIN_SIMILARITY_GEMINI" if provider == "gemini" else "RETRIEVAL_MIN_SIMILARITY"
+
+
 def fetch_corpus(mode: str) -> list[tuple[str, str]]:
-    docs, chunks = ("documents", "chunks") if mode == "baseline" else ("documents_v2", "chunks_v2")
+    if mode == "baseline":
+        docs, chunks = "documents", "chunks"
+    else:
+        docs, chunks = profile().doc_table, profile().chunk_table
     with psycopg.connect(database_url(), prepare_threshold=None, connect_timeout=15) as conn:
         rows = conn.execute(
             f"SELECT c.content, d.filename, d.title FROM {chunks} c JOIN {docs} d ON d.id = c.document_id"
@@ -92,26 +113,28 @@ def new_searcher(hybrid: bool | None):
     return run
 
 
-def suggest_threshold(good: list[float], bad: list[float]) -> str:
+def suggest_threshold(good: list[float], bad: list[float], name: str = "RETRIEVAL_MIN_SIMILARITY") -> str:
     if not good or not bad:
         return "Data kurang untuk menyarankan ambang."
     lo, hi = min(good), max(bad)
     head = f"skor top terendah (ada jawaban)={lo:.3f} | skor top tertinggi (tidak ada jawaban)={hi:.3f}"
     if lo > hi:
-        return f"{head}\nTerpisah. Saran RETRIEVAL_MIN_SIMILARITY={(lo + hi) / 2:.3f}"
+        return f"{head}\nTerpisah. Saran {name}={(lo + hi) / 2:.3f}"
     safe = max(lo - 0.005, 0.0)
     blocked = sum(b < safe for b in bad)
     value = f"{safe:.3f}" if blocked else "0"
     return (f"{head}\nTUMPANG TINDIH: ambang tidak bisa memisahkan semuanya. "
-            f"Saran RETRIEVAL_MIN_SIMILARITY={value} (memblokir {blocked}/{len(bad)} tanpa menolak yang ada jawabannya)")
+            f"Saran {name}={value} (memblokir {blocked}/{len(bad)} tanpa menolak yang ada jawabannya)")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=("baseline", "new"), default="new")
     ap.add_argument("--hybrid", choices=("on", "off"), help="override HYBRID_SEARCH (mode new only)")
+    ap.add_argument("--provider", choices=PROVIDERS, help="override EMBEDDING_PROVIDER")
     ap.add_argument("--verbose", action="store_true", help="show the retrieved chunks")
     args = ap.parse_args()
+    provider = use_provider(args.provider)
 
     corpus = fetch_corpus(args.mode)
     if not corpus:
@@ -119,8 +142,10 @@ def main() -> None:
     run = baseline_searcher() if args.mode == "baseline" else new_searcher(
         None if args.hybrid is None else args.hybrid == "on")
 
-    print(f"mode={args.mode} hybrid={args.hybrid or 'env'} chunks={len(corpus)}")
-    hits4 = hits6 = total = 0
+    print(f"provider={'baseline-minilm' if args.mode == 'baseline' else provider} "
+          f"mode={args.mode} hybrid={args.hybrid or 'env'} chunks={len(corpus)}")
+    hits4 = hits6 = total = first = 0
+    reciprocal = 0.0
     good: list[float] = []
     bad: list[float] = []
     for i, (q, doc_re, text_re) in enumerate(QUESTIONS, 1):
@@ -136,6 +161,8 @@ def main() -> None:
             total += 1
             hits4 += bool(rank and rank <= 4)
             hits6 += bool(rank)
+            first += rank == 1
+            reciprocal += 1 / rank if rank else 0
             good.append(top)
             status = f"rank={rank}" if rank else "MISS"
         n_docs = len({r[1] for r in res})
@@ -144,8 +171,9 @@ def main() -> None:
             for p, r in enumerate(res, 1):
                 print(f"      {p}) {r[2]:.3f} {r[1]} | {r[3]}")
     if total:
-        print(f"\nhit@4 = {hits4}/{total} ({hits4 / total:.0%})   hit@6 = {hits6}/{total} ({hits6 / total:.0%})")
-    print(suggest_threshold(good, bad))
+        print(f"\nhit@4 = {hits4}/{total} ({hits4 / total:.0%})   hit@6 = {hits6}/{total} ({hits6 / total:.0%})   "
+              f"peringkat-1 = {first}/{total}   MRR = {reciprocal / total:.2f}")
+    print(suggest_threshold(good, bad, threshold_name(provider)))
 
 
 if __name__ == "__main__":

@@ -20,3 +20,29 @@ jobs:
           cache-dependency-path: requirements-ci.txt
       - run: pip install -r requirements-ci.txt
       - run: python -m pytest -q
+
+  deploy-image:
+    # Builds the Render image, boots it with 512 MB and prints its memory use.
+    # Dummy settings: no real database or API call (so /health answers 503).
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f Dockerfile.render -t travel-rag-deploy .
+      - name: Heavy libraries must be absent
+        run: |
+          docker run --rm travel-rag-deploy python -c "import importlib.util as u; bad=[m for m in ('torch','sentence_transformers','transformers') if u.find_spec(m)]; assert not bad, bad"
+      - name: Boot and measure idle memory
+        run: |
+          docker run -d --name api --memory 512m --memory-swap 512m -p 10000:10000 \
+            -e DATABASE_URL=postgresql://u:p@127.0.0.1:1/db -e GROQ_API_KEY=dummy -e GEMINI_API_KEY=dummy \
+            travel-rag-deploy
+          code=000
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:10000/health || true)
+            [ "$code" = "503" ] && break
+            sleep 2
+          done
+          docker logs api
+          docker stats --no-stream api
+          test "$code" = "503"

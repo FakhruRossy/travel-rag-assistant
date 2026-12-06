@@ -1,4 +1,4 @@
-"""Embed the question, run (hybrid) search on chunks_v2, return chunks + similarity + metadata."""
+"""Embed the question, run (hybrid) search on the provider's chunk table, return chunks + metadata."""
 import json
 import logging
 from dataclasses import dataclass, field, replace
@@ -8,8 +8,8 @@ from psycopg.rows import dict_row
 
 from app import db
 from app.config import get_settings
-from app.ingest import embedder
-from app.rag import query
+from app.ingest import embedder, env
+from app.rag import ambiguity, query
 from app.rag.errors import RetrievalDBError
 
 log = logging.getLogger(__name__)
@@ -27,12 +27,14 @@ class RetrievedChunk:
     doc_title: str | None = None
     chunk_id: str | None = None
     metadata: dict = field(default_factory=dict)
+    # Set on every chunk of an ambiguous question: the reply to use if the LLM refuses anyway
+    clarify: str | None = None
 
 
 def embed_question(text: str) -> list[float]:
     # No silent fallback: a wrong prefix or model would quietly ruin the ranking.
     vec = embedder.embed_query(text)
-    expected = get_settings().EMBEDDING_DIM
+    expected = env.profile(get_settings().provider).dim
     if len(vec) != expected:
         raise RuntimeError(f"Query embedding has {len(vec)} dims, expected {expected}")
     return vec
@@ -50,9 +52,10 @@ def _as_dict(value) -> dict:
     return {}
 
 
-def search(question: str, top_k: int | None = None, hybrid: bool | None = None) -> list[RetrievedChunk]:
-    """Top-k chunks in ranked order, with NO threshold applied (useful for tuning)."""
+def _search(question: str, top_k: int | None, hybrid: bool | None):
+    """(ranked top-k, every candidate in score order, documents)."""
     cfg = get_settings()
+    prof = env.profile(cfg.provider)
     k = top_k or cfg.RETRIEVAL_TOP_K
     use_hybrid = cfg.HYBRID_SEARCH if hybrid is None else hybrid
     vec_text = "[" + ",".join(f"{x:.7f}" for x in embed_question(question)) + "]"
@@ -60,10 +63,11 @@ def search(question: str, top_k: int | None = None, hybrid: bool | None = None) 
     try:
         with db.get_pool().connection(timeout=10) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
-                cur.execute("SELECT id, filename, title FROM documents_v2")
+                # Table and function names come from the fixed Profile list, never from input
+                cur.execute(f"SELECT id, filename, title FROM {prof.doc_table}")
                 docs = cur.fetchall()
                 cur.execute(
-                    "SELECT * FROM search_chunks_v2(%s::vector, %s::text, %s::int, %s::int)",
+                    f"SELECT * FROM {prof.search_fn}(%s::vector, %s::text, %s::int, %s::int)",
                     (vec_text, ts, max(cfg.HYBRID_CANDIDATES, k), cfg.RRF_K),
                 )
                 rows = cur.fetchall()
@@ -75,51 +79,58 @@ def search(question: str, top_k: int | None = None, hybrid: bool | None = None) 
         raise
 
     if not rows:
-        log.warning("chunks_v2 returned nothing. Did you run the ingest after apply_hybrid_schema?")
+        log.warning("%s returned nothing. Did you run the ingest after applying the schema?", prof.chunk_table)
     for r in rows:
         r["metadata"] = _as_dict(r.get("metadata"))
     stored = {r["metadata"].get("embedding_model") for r in rows} - {None}
-    if stored and stored != {cfg.EMBEDDING_MODEL}:
+    if stored and stored != {prof.model_id}:
         raise RuntimeError(
-            f"chunks_v2 was embedded with {sorted(stored)} but EMBEDDING_MODEL={cfg.EMBEDDING_MODEL}. "
+            f"{prof.chunk_table} was embedded with {sorted(stored)} but the settings say {prof.model_id}. "
             "Fix .env or run the ingest again."
         )
 
-    ranked = query.rank(rows, docs, question, k, package_boost=cfg.PACKAGE_BOOST,
-                        day_boost=cfg.DAY_BOOST, max_per_doc=cfg.MAX_PER_DOC)
+    boosts = dict(package_boost=cfg.PACKAGE_BOOST, day_boost=cfg.DAY_BOOST)
+    ranked = query.rank(rows, docs, question, k, max_per_doc=cfg.MAX_PER_DOC, **boosts)
+    pool = query.rank(rows, docs, question, len(rows), max_per_doc=0, **boosts)
     by_id = {d["id"]: d for d in docs}
-    chunks: list[RetrievedChunk] = []
-    for r in ranked:
-        meta = r["metadata"]
-        doc = by_id.get(r["document_id"], {})
-        page = meta.get("page")
-        section = meta.get("section")
-        chunks.append(
-            RetrievedChunk(
-                content=r.get("content") or "",
-                similarity=float(r["similarity"]),
-                filename=meta.get("filename") or doc.get("filename"),
-                page=int(page) if isinstance(page, (int, float)) else None,
-                section=section if section and section != "None" else DEFAULT_SECTION,
-                doc_title=meta.get("doc_title") or doc.get("title"),
-                chunk_id=str(r["id"]),
-                metadata=meta,
-            )
-        )
-    return chunks
+    return [_to_chunk(r, by_id) for r in ranked], [_to_chunk(r, by_id) for r in pool], docs
 
 
-def _with_scope(chunks: list[RetrievedChunk], question: str) -> list[RetrievedChunk]:
+def _to_chunk(r: dict, by_id: dict) -> RetrievedChunk:
+    meta = r["metadata"]
+    doc = by_id.get(r["document_id"], {})
+    page = meta.get("page")
+    section = meta.get("section")
+    return RetrievedChunk(
+        content=r.get("content") or "",
+        similarity=float(r["similarity"]),
+        filename=meta.get("filename") or doc.get("filename"),
+        page=int(page) if isinstance(page, (int, float)) else None,
+        section=section if section and section != "None" else DEFAULT_SECTION,
+        doc_title=meta.get("doc_title") or doc.get("title"),
+        chunk_id=str(r["id"]),
+        metadata=meta,
+    )
+
+
+def search(question: str, top_k: int | None = None, hybrid: bool | None = None) -> list[RetrievedChunk]:
+    """Top-k chunks in ranked order, with NO threshold applied (useful for tuning)."""
+    return _search(question, top_k, hybrid)[0]
+
+
+def _with_scope(chunks: list[RetrievedChunk], question: str, note: str | None = None) -> list[RetrievedChunk]:
     """Tell the LLM which document each rule belongs to (general FAQ vs one package)."""
     docs = {c.filename: {"id": c.filename, "filename": c.filename, "title": c.doc_title} for c in chunks}
     named = query.detect_packages(question, list(docs.values()))
+    if note is None and not named and len(docs) > 1:
+        note = ("Catatan: pertanyaan tidak menyebut nama paket yang dikenali. Utamakan FAQ umum; "
+                "jika aturan tiap paket berbeda, jelaskan bedanya atau minta pengguna memilih paket.")
     out = []
     for i, c in enumerate(chunks):
         scope = "FAQ umum agen" if query.is_faq(docs[c.filename]) else f"khusus {c.doc_title or c.filename}"
         header = f"Cakupan: {scope}"
-        if i == 0 and not named and len(docs) > 1:
-            header = ("Catatan: pertanyaan tidak menyebut nama paket yang dikenali. Utamakan FAQ umum; "
-                      "jika aturan tiap paket berbeda, jelaskan bedanya atau minta pengguna memilih paket.\n" + header)
+        if i == 0 and note:
+            header = f"{note}\n{header}"
         out.append(replace(c, content=f"{header}\n{c.content}"))
     return out
 
@@ -128,13 +139,24 @@ def retrieve(question: str, top_k: int | None = None) -> list[RetrievedChunk]:
     """Chunks for the LLM. Empty if even the best cosine similarity is below the threshold.
 
     The threshold gates the whole question, so keyword hits with a low cosine are not dropped.
+    Exception (AMBIGUITY_FIX): no package named and the topic is found in package documents.
     """
-    return gate(search(question, top_k), question)
+    cfg = get_settings()
+    ranked, pool, docs = _search(question, top_k, None)
+    found = ambiguity.find(question, pool, docs) if cfg.AMBIGUITY_FIX else None
+    if found is None:
+        return gate(ranked, question)
+    seen = {c.chunk_id for c in found.chunks}
+    extra = [c for c in ranked if c.chunk_id not in seen]
+    limit = max(top_k or cfg.RETRIEVAL_TOP_K, len(found.chunks))
+    context = (found.chunks + extra)[:limit]
+    scoped = _with_scope(context, question, note=found.note)
+    return [replace(c, clarify=found.clarification) for c in scoped]
 
 
 def gate(chunks: list[RetrievedChunk], question: str) -> list[RetrievedChunk]:
     """Apply the per-question threshold and add scope headers to search() results."""
-    min_sim = get_settings().RETRIEVAL_MIN_SIMILARITY
+    min_sim = get_settings().min_similarity
     if not chunks or max(c.similarity for c in chunks) < min_sim:
         return []
     return _with_scope(chunks, question)

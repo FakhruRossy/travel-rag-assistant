@@ -1,0 +1,6 @@
+# Runtime of the deploy image (EMBEDDING_PROVIDER=gemini): no torch, no sentence-transformers
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+pydantic-settings==2.7.1
+psycopg[binary,pool]==3.2.3
+httpx==0.27.2

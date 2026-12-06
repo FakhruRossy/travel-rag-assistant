@@ -1,9 +1,7 @@
+# Full local image: runtime + local embedding model + PDF ingest
 --extra-index-url https://download.pytorch.org/whl/cpu
 
-fastapi==0.115.6
-uvicorn[standard]==0.34.0
-pydantic-settings==2.7.1
-psycopg[binary,pool]==3.2.3
+-r requirements-deploy.txt
 pgvector==0.3.6
 openai==1.58.1
 pypdf==5.1.0
@@ -11,5 +9,3 @@ numpy==1.26.4
 torch==2.5.1+cpu
 transformers==4.47.1
 sentence-transformers==3.3.1
-
-httpx==0.27.2

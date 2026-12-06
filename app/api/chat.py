@@ -4,7 +4,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.ratelimit import rate_limit
 from app.rag import pipeline
-from app.rag.errors import LLMQuotaError, LLMUnavailableError, RetrievalDBError
+from app.rag.errors import (
+    EmbeddingQuotaError, EmbeddingUnavailableError, LLMQuotaError, LLMUnavailableError, RetrievalDBError,
+)
 
 router = APIRouter()
 
@@ -40,6 +42,14 @@ def chat(body: ChatRequest) -> ChatResponse:
             "Kuota model AI sedang habis. Coba lagi beberapa menit lagi.",
             headers={"Retry-After": "60"},
         )
+    except EmbeddingQuotaError as exc:
+        raise HTTPException(
+            429,
+            "Kuota layanan pencarian sedang habis. Coba lagi nanti.",
+            headers={"Retry-After": str(int(exc.retry_after) + 1)},
+        )
+    except EmbeddingUnavailableError:
+        raise HTTPException(502, "Layanan pencarian sedang tidak tersedia.")
     except LLMUnavailableError:
         raise HTTPException(502, "Layanan model AI sedang tidak tersedia.")
     return ChatResponse(

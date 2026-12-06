@@ -1,0 +1,19 @@
+# Local rehearsal of Render Free (512 MB, no swap):
+#   docker compose -p render -f docker-compose.render.yml up --build -d
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.render
+    env_file: .env
+    environment:
+      EMBEDDING_PROVIDER: gemini
+      PORT: "10000"
+      CLIENT_IP_HEADER: true-client-ip
+      RATE_LIMIT_PER_MINUTE: "5"
+      RATE_LIMIT_PER_DAY: "200"
+    ports:
+      - "10000:10000"
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 0.5

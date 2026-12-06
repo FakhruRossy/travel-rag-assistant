@@ -1,0 +1,36 @@
+# Render Blueprint: https://render.com/docs/blueprint-spec
+services:
+  - type: web
+    name: travel-rag-assistant
+    runtime: docker
+    plan: free
+    region: singapore   # cannot be changed later; pick the one nearest to the database
+    dockerfilePath: ./Dockerfile.render
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    envVars:
+      # Secrets: asked once in the dashboard, never stored in the repo
+      - key: DATABASE_URL
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: EMBEDDING_PROVIDER
+        value: gemini
+      - key: GEMINI_EMBEDDING_MODEL
+        value: gemini-embedding-2
+      - key: GEMINI_EMBEDDING_DIM
+        value: "768"
+      # Replace after calibrating (README); 0 = threshold off
+      - key: RETRIEVAL_MIN_SIMILARITY_GEMINI
+        value: "0"
+      - key: RATE_LIMIT_PER_MINUTE
+        value: "5"
+      - key: RATE_LIMIT_PER_DAY
+        value: "200"
+      - key: CLIENT_IP_HEADER
+        value: true-client-ip
+      - key: PORT
+        value: "10000"

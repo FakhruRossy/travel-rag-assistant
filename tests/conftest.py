@@ -7,10 +7,12 @@ import pytest
 os.environ["DATABASE_URL"] = "postgresql://u:p@localhost:5432/db"
 os.environ["GROQ_API_KEY"] = "test"
 os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ.pop("GEMINI_API_KEY", None)
 
 # Any attempt to load the real model libraries fails loudly instead of downloading
 sys.modules["sentence_transformers"] = None
 sys.modules["transformers"] = None
+sys.modules["torch"] = None
 
 from app.config import Settings, get_settings  # noqa: E402
 

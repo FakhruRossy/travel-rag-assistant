@@ -1,5 +1,6 @@
-"""Embedding with sentence-transformers: lazy singleton, batching, normalized vectors.
+"""Embedding front door: EMBEDDING_PROVIDER=local (sentence-transformers) or gemini (API).
 
+Heavy libraries are imported lazily, so the deploy image works without them.
 e5 models need "query: " / "passage: " prefixes; other models get the text unchanged.
 """
 from __future__ import annotations
@@ -7,7 +8,8 @@ from __future__ import annotations
 import re
 import threading
 
-from app.ingest.env import embedding_dim, embedding_model
+from app.ingest import gemini
+from app.ingest.env import embedding_dim, embedding_model, embedding_provider
 
 BATCH_SIZE = 16        # small batches keep RAM low under WSL 4GB
 MAX_SEQ_LEN = 512      # model default is 128; raise it so 300-400 token chunks are not truncated
@@ -56,7 +58,8 @@ def get_model():
 
 
 def get_token_counter():
-    """Token counter backed by the embedding model's own tokenizer (tokenizer files only)."""
+    """Token counter used for chunking: always the local model's tokenizer, so both
+    providers index identical chunks. Needs the full (local) image."""
     global _tokenizer
     if _tokenizer is None:
         with _lock:
@@ -70,11 +73,15 @@ def get_token_counter():
 
 def embed_texts(texts: list[str], batch_size: int = BATCH_SIZE) -> list[list[float]]:
     """Encode document chunks (passages); returns L2-normalized vectors."""
+    if embedding_provider() == "gemini":
+        return gemini.embed_documents(texts)
     return _encode(add_prefix(texts, "passage", embedding_model()), batch_size)
 
 
 def embed_query(text: str) -> list[float]:
     """Encode one search question."""
+    if embedding_provider() == "gemini":
+        return gemini.embed_query(text)
     return _encode(add_prefix([text], "query", embedding_model()), 1)[0]
 
 

@@ -34,6 +34,7 @@ def main() -> int:
     for noisy in ("httpx", "httpcore", "urllib3", "sentence_transformers", "pypdf"):
         logging.getLogger(noisy).setLevel(logging.ERROR)
 
+    from app.ingest import env, gemini
     from app.ingest.chunker import chunk_pages
     from app.ingest.embedder import embed_texts, get_model, get_token_counter
     from app.ingest.loader import load_pdf
@@ -50,8 +51,14 @@ def main() -> int:
     t_start = time.perf_counter()
     try:
         count = get_token_counter()
+        prof = env.profile()
+        print(f"provider={prof.provider} model={prof.model_id} tabel={prof.chunk_table}")
         if not args.dry_run:
-            get_model()  # fail fast on dimension mismatch before touching any PDF
+            if prof.provider == "gemini":
+                env.gemini_api_key()
+                gemini.set_patient()  # wait out the per-minute limit instead of failing
+            else:
+                get_model()  # fail fast on dimension mismatch before touching any PDF
     except Exception as exc:  # fatal: every PDF would fail the same way
         print(f"[GAGAL] Model/embedding tidak siap: {exc}")
         return 2

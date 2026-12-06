@@ -12,7 +12,7 @@ RUN useradd -m -u 1000 app \
 
 WORKDIR /app
 
-COPY requirements.txt .
+COPY requirements.txt requirements-deploy.txt ./
 RUN pip install -r requirements.txt
 
 # Download the embedding model at build time (before COPY . so code changes keep this layer)
