@@ -57,6 +57,9 @@ def ask(question: str, use_cache: bool = True) -> RagResult:
     if not chunks:
         # No relevant context: skip the LLM entirely to save quota
         result = RagResult(answer=NOT_FOUND_ANSWER)
+    elif chunks[0].ask_first and chunks[0].clarify:
+        # Rule differs per package and the customer named none: ask, do not let the LLM guess
+        result = RagResult(answer=chunks[0].clarify)
     else:
         messages, used = build_messages(question, chunks, cfg.CONTEXT_TOKEN_BUDGET)
         out = llm.generate(messages)

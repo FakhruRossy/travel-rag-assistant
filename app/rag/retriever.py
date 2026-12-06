@@ -29,6 +29,8 @@ class RetrievedChunk:
     metadata: dict = field(default_factory=dict)
     # Set on every chunk of an ambiguous question: the reply to use if the LLM refuses anyway
     clarify: str | None = None
+    # True when the clarification must be sent instead of an LLM answer (see ambiguity.Topic)
+    ask_first: bool = False
 
 
 def embed_question(text: str) -> list[float]:
@@ -151,7 +153,7 @@ def retrieve(question: str, top_k: int | None = None) -> list[RetrievedChunk]:
     limit = max(top_k or cfg.RETRIEVAL_TOP_K, len(found.chunks))
     context = (found.chunks + extra)[:limit]
     scoped = _with_scope(context, question, note=found.note)
-    return [replace(c, clarify=found.clarification) for c in scoped]
+    return [replace(c, clarify=found.clarification, ask_first=found.ask_first) for c in scoped]
 
 
 def gate(chunks: list[RetrievedChunk], question: str) -> list[RetrievedChunk]:

@@ -289,6 +289,7 @@ def chunk_pages(
 
     Small sections are packed together until the chunk holds >= min_fill * chunk_size
     tokens (0 = never merge sections). Overlap applies only inside one section.
+    A section that fits in one chunk is never split across chunks.
     """
     if not MIN_CHUNK_SIZE <= chunk_size <= MAX_CHUNK_SIZE:
         raise ValueError(f"chunk_size must be {MIN_CHUNK_SIZE}-{MAX_CHUNK_SIZE}, got {chunk_size}")
@@ -327,6 +328,12 @@ def chunk_pages(
                 for j, piece in enumerate(_split_long(u.text, budget, tok)):
                     items.append(_Item(_Unit(piece, u.page, u.newline and j == 0), tok(piece), sec))
 
+    # Total tokens per section. A section that fits in one chunk is never cut in two
+    # (a cancellation table must keep its heading and every row together).
+    section_tok: dict[str | None, int] = {}
+    for it in items:
+        section_tok[it.section] = section_tok.get(it.section, 0) + it.tok
+
     chunks: list[Chunk] = []
 
     def emit(cur: list[_Item]) -> None:
@@ -355,6 +362,11 @@ def chunk_pages(
                 split = True
             else:
                 split = cur_tok >= fill_target
+                # The next section fits whole in a fresh chunk but not in the space left here:
+                # start a new chunk now instead of letting it overflow halfway.
+                if (not split and after and not _is_day(after) and section_tok[after] <= budget
+                        and cur_tok + tok(f"[{after}]\n") + section_tok[after] > budget):
+                    split = True
             if split:
                 emit(cur)  # section boundary and chunk already full enough
                 cur, cur_tok, has_new = [], 0, False
