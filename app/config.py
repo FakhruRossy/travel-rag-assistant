@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     # --- Room 3 ---
     # If the BEST cosine similarity of a question is below this, nothing is returned
     # (0 disables). Tune per model with scripts/eval_retrieval.py.
-    RETRIEVAL_MIN_SIMILARITY: float = 0.0
+    RETRIEVAL_MIN_SIMILARITY: float = 0.80  # tuned for multilingual-e5-small
     # Rough token budget for the context block (rest of the ~6K limit is
     # system prompt + question + completion)
     CONTEXT_TOKEN_BUDGET: int = 2800
@@ -39,6 +39,15 @@ class Settings(BaseSettings):
     CACHE_MAX_ITEMS: int = 200
     # Requests per minute per client IP (0 disables)
     RATE_LIMIT_PER_MINUTE: int = 10
+    # --- Room 4: demo / deploy ---
+    # Requests per 24 h for ALL clients together, to protect the LLM quota (0 disables)
+    RATE_LIMIT_PER_DAY: int = 0
+    # Header set (overwritten) by the platform that holds the client IP, e.g. x-real-ip
+    CLIENT_IP_HEADER: str = ""
+    # Else: take the N-th X-Forwarded-For entry from the right (0 = do not read it)
+    TRUSTED_PROXY_HOPS: int = 0
+    # Load the embedding model at startup instead of on the first question
+    PRELOAD_MODEL: bool = False
     # gpt-oss only: low | medium | high ("none" or empty = do not send)
     LLM_REASONING_EFFORT: str = "low"
 

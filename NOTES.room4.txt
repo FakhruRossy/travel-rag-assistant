@@ -1,0 +1,4 @@
+Set baru 19 pertanyaan: hit@4 12/12, peringkat-1 10/12, MRR 0.90
+Perilaku jawaban 18/19 sesuai harapan
+Gagal: pertanyaan ambigu soal pelunasan tidak minta klarifikasi
+Ambang 0.80: salah blokir 0/12, terblokir 0/5

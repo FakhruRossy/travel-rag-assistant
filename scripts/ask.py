@@ -6,8 +6,25 @@ import argparse
 
 from app import db
 from app.config import get_settings
-from app.rag import pipeline, retriever
+from app.rag import pipeline, prompt, retriever
 from app.rag.errors import LLMQuotaError, LLMUnavailableError, RetrievalDBError
+
+
+def debug_lines(question: str, chunks: list) -> list[str]:
+    """CTX = sent to the LLM, CUT = over the token budget, GATE = whole question blocked.
+
+    The threshold applies to the best score of the question, not to each chunk.
+    """
+    cfg = get_settings()
+    passed = retriever.gate(chunks, question)
+    used = {c.chunk_id for c in prompt.pack_context(passed, cfg.CONTEXT_TOKEN_BUDGET)[1]}
+    lines = [f"min_similarity={cfg.RETRIEVAL_MIN_SIMILARITY} top_k={cfg.RETRIEVAL_TOP_K} "
+             f"budget={cfg.CONTEXT_TOKEN_BUDGET}"]
+    for c in chunks:
+        flag = "GATE" if not passed else "CTX " if c.chunk_id in used else "CUT "
+        low = " (cos < ambang)" if c.similarity < cfg.RETRIEVAL_MIN_SIMILARITY else ""
+        lines.append(f"  [{flag}] {c.similarity:.3f} {c.filename} p.{c.page} | {c.section}{low}")
+    return lines
 
 
 def main() -> int:
@@ -19,11 +36,7 @@ def main() -> int:
     db.init_pool()
     try:
         if args.debug:
-            cfg = get_settings()
-            print(f"min_similarity={cfg.RETRIEVAL_MIN_SIMILARITY} top_k={cfg.RETRIEVAL_TOP_K}")
-            for c in retriever.search(args.question):
-                flag = "ok  " if c.similarity >= cfg.RETRIEVAL_MIN_SIMILARITY else "DROP"
-                print(f"  [{flag}] {c.similarity:.3f} {c.filename} p.{c.page} | {c.section}")
+            print("\n".join(debug_lines(args.question, retriever.search(args.question))))
         try:
             res = pipeline.ask(args.question, use_cache=False)
         except RetrievalDBError as exc:
@@ -36,6 +49,8 @@ def main() -> int:
         print(f"model : {res.model}  tokens: {res.total_tokens}")
         for s in res.sources:
             print(f"source: {s.filename} p.{s.page} ({s.similarity})")
+        if not res.sources:
+            print("source: (tidak ada)")
         return 0
     finally:
         db.close_pool()

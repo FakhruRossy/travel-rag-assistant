@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 
-DEFAULT_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
+DEFAULT_MODEL = "intfloat/multilingual-e5-small"  # same default as app.config
 DEFAULT_DIM = 384
 
 

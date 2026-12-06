@@ -4,6 +4,7 @@ from dataclasses import dataclass, field, replace
 from app.config import get_settings
 from app.rag import llm, retriever
 from app.rag.cache import TTLCache, normalize
+from app.rag.citations import source_line, split_answer
 from app.rag.prompt import NOT_FOUND_ANSWER, build_messages
 
 
@@ -59,9 +60,12 @@ def ask(question: str, use_cache: bool = True) -> RagResult:
     else:
         messages, used = build_messages(question, chunks, cfg.CONTEXT_TOKEN_BUDGET)
         out = llm.generate(messages)
+        text, cited = split_answer(out.text, used)
+        line = source_line(cited)
+        answer = text or NOT_FOUND_ANSWER
         result = RagResult(
-            answer=out.text,
-            sources=_sources(used),
+            answer=f"{answer}\n\n{line}" if line else answer,
+            sources=_sources(cited),
             model=out.model,
             total_tokens=out.total_tokens,
         )

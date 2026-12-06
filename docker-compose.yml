@@ -4,11 +4,5 @@ services:
     env_file: .env
     ports:
       - "8000:8000"
-    volumes:
-      # Persist HuggingFace model cache across rebuilds
-      - hf_cache:/home/app/.cache/huggingface
     mem_limit: 2g
     restart: unless-stopped
-
-volumes:
-  hf_cache:

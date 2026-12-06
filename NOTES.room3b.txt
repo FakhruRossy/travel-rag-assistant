@@ -1,0 +1,5 @@
+Eval 14 pertanyaan (10 berjawaban), data fiktif, 15 chunk (baseline)
+Baseline MiniLM : hit@4 9/10, peringkat-1 2/10, MRR 0.48
+e5 + perbaikan  : hit@4 10/10, peringkat-1 9/10, MRR 0.95
+Hybrid on/off   : tidak ada beda peringkat
+Keterbatasan    : dataset kecil, ambang skor masih tumpang tindih

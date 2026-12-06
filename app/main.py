@@ -6,11 +6,15 @@ from fastapi.responses import JSONResponse
 
 from app import db
 from app.api.chat import router as chat_router
+from app.config import get_settings
+from app.ingest import embedder
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_pool()
+    if get_settings().PRELOAD_MODEL:
+        embedder.get_model()
     yield
     db.close_pool()
 

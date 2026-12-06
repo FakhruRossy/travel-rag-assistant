@@ -11,5 +11,7 @@ __pycache__/
 *.pyc
 .pytest_cache/
 tests/
+.github/
+docs/
 *.zip
 NOTES*.md

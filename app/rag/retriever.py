@@ -129,8 +129,12 @@ def retrieve(question: str, top_k: int | None = None) -> list[RetrievedChunk]:
 
     The threshold gates the whole question, so keyword hits with a low cosine are not dropped.
     """
+    return gate(search(question, top_k), question)
+
+
+def gate(chunks: list[RetrievedChunk], question: str) -> list[RetrievedChunk]:
+    """Apply the per-question threshold and add scope headers to search() results."""
     min_sim = get_settings().RETRIEVAL_MIN_SIMILARITY
-    chunks = search(question, top_k)
     if not chunks or max(c.similarity for c in chunks) < min_sim:
         return []
     return _with_scope(chunks, question)
