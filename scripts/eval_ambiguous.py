@@ -29,7 +29,7 @@ CASES = [
     ("umum", "DP-nya berapa ya?"),
     ("umum", "Kalau saya batal seminggu sebelum berangkat, kena potongan berapa?"),
     ("luar", "Hari ke-2 ngapain aja?"),
-    ("luar", "Sudah termasuk makan belum?"),
+    ("topik", "Sudah termasuk makan belum?"),
     ("tolak", "Kapan pelunasan paket umroh?"),
     ("tolak", "Berapa DP untuk tur ke Korea?"),
 ]
